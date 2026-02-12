@@ -6,13 +6,45 @@ import time
 from config import api_key, server_token
 
 import random
+import threading
 
 URL = 'pve.jamaccao.cn'
 PORT = 18923
 TOKEN = server_token
 
+class LoopManager:
+    def __init__(self):
+        self.loop = None
+        self.thread = None
+    
+    def start(self):
+        """在新线程中启动事件循环"""
+        self.thread = threading.Thread(target=self._run_loop, daemon=True)
+        self.thread.start()
+    
+    def _run_loop(self):
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+    
+    def run_coroutine(self, coro):
+        """线程安全地运行协程"""
+        if self.loop and self.loop.is_running():
+            return asyncio.run_coroutine_threadsafe(coro, self.loop)
+        return None
+
+# 初始化事件循环管理器
+MsgLoopManager = LoopManager()
+MsgLoopManager.start()
+
 from AI import ClientFactory, Tool
 from Memory import MemoryKV
+
+class StatusMachine(enumerate):
+    IDLE = 0
+    Replying = 1
+
+MainStatusMachine = StatusMachine.IDLE
 
 memory = MemoryKV(storage_file="my_memory.json")
 ai = ClientFactory(api_key)
@@ -89,16 +121,21 @@ async def progress_msg(response, websocket):
     timestr = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()) 
     askstr = f'[uid:{uid},nickname:{nickname}][{timestr}]{umsg}'
     print(askstr)
-    msg = ai.user_ask(askstr)
 
-    for part in msg.split("\\break{}"):
-        part = part.strip()
+    break_str = "\\break{}"
 
-        汉字字数 = sum(1 for char in part if ord(char) > 127)
+    with ai.stream_user_ask(askstr) as reply:
+        reply_str = ""
+        for chunk in reply:
+            reply_str += chunk
+            if reply_str.find(break_str) != -1:
+                (part, reply_str) = reply_str.split(break_str, 1)
+                MsgLoopManager.run_coroutine(websocket.send(reply_msg(context, part)))
 
-
-        await asyncio.sleep(sum(( random.randint(1,3) for i in range(1,汉字字数))) / 10)
-        await websocket.send(reply_msg(context, part))
+    # for part in msg.split("\\break{}"):
+    #     part = part.strip()
+    #     汉字字数 = sum(1 for char in part if ord(char) > 127)
+    #     await asyncio.sleep(sum(( random.randint(1,3) for i in range(1,汉字字数))) / 10)
 
 async def client():
     uri = f'ws://{URL}:{PORT}/ws'
@@ -109,7 +146,7 @@ async def client():
         try:
             while True:
                 response = await websocket.recv()
-                asyncio.create_task(progress_msg(response, websocket))
+                MsgLoopManager.run_coroutine(progress_msg(response, websocket))
         except Exception as e:
             raise e
 
